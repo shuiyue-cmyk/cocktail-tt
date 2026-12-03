@@ -8,7 +8,7 @@
  */
 
 import { registerCocktailSubpanel } from '../core/subpanels.js';
-import { IS_TAURITAVERN, isBoundedChatSurface } from '../core/host.js';
+import { IS_TAURITAVERN } from '../core/host.js';
 
 const EXTENSION_NAME = 'st-chat-render-optimizer';
 
@@ -55,9 +55,7 @@ let _isLoadingMore = false;
 let _loadMoreBatchSize = DEFAULT_SETTINGS.loadMoreBatchSize;
 let _chatRenderOptimizerEnabled = DEFAULT_SETTINGS.enabled;
 let _nativeLoadMoreHandlers = null;
-// 宿主在 #show_more_messages 上绑定的事件类型：
-// 上游 ST 是 mouseup/touchend，TauriTavern 是 click。按实际捕获到的类型接管，
-// 否则会出现“我们的 mouseup 处理器 + 宿主的 click 处理器”各加载一批的双重加载。
+// 按宿主实际绑定的事件类型接管加载按钮，避免一次操作加载两批消息。
 const LOAD_MORE_EVENT_TYPES = ['mouseup', 'touchend', 'click'];
 let _loadMoreEventTypes = ['mouseup', 'touchend'];
 let _nativeLoadMoreHandlersRestored = true;
@@ -116,7 +114,7 @@ function ensureExtensionSettings(ctx) {
 
   // Old builds wrote hideCodeBlocks:true as a default into persisted settings.
   // Migrate once so the new default is visibly OFF even for existing installs.
-  const shouldMigrateHideCodeDefaultOff = s.hideCodeBlocksDefaultOffMigrated !== true;
+  const shouldMigrateHideCodeDefaultOff = !IS_TAURITAVERN && s.hideCodeBlocksDefaultOffMigrated !== true;
 
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
     if (s[k] === undefined) s[k] = v;
@@ -158,14 +156,13 @@ function saveSettings(ctx) {
 }
 
 /**
- * 写入 power_user.chat_truncation，并记住宿主/用户原来的值，模块被关闭时还原。
+ * 写入 power_user.chat_truncation，并记住宿主/用户原来的值。
  *
  * - appliedChatTruncation：上一次由本模块写入的值。当前值与之不同，说明是用户（或宿主）改过，
  *   此时把当前值当作新的“原值”记入 hostChatTruncation（随扩展设置持久化，重启后仍可还原）。
- * - 模块总开关关闭：若当前值仍是我们写的，则还原原值；不再像上游那样写成“无限”。
  * - 用户显式关闭“启用分页渲染”：仍写成“无限”，这是用户明确要求的行为。
  */
-function applyChatTruncation(ctx, s, moduleEnabled) {
+function applyChatTruncation(ctx, s) {
   const pu = ctx?.powerUserSettings;
   if (!pu || !s) return;
 
@@ -174,28 +171,35 @@ function applyChatTruncation(ctx, s, moduleEnabled) {
     s.hostChatTruncation = current;
   }
 
-  let next;
-  if (!moduleEnabled) {
-    next = s.hostChatTruncation;
-    if (current !== s.appliedChatTruncation || next === undefined) {
-      // 不是我们写的（或没有可还原的值）：保持现状。
-      s.appliedChatTruncation = undefined;
-      return;
-    }
-    s.appliedChatTruncation = undefined;
-  } else if (!s.enablePagedRender) {
-    // Use a very large truncation value to effectively disable pagination render.
-    next = UNLIMITED_INT_MAX;
-    s.appliedChatTruncation = next;
-  } else {
-    next = clampInt(s.initialRenderCount, 1, UNLIMITED_INT_MAX, DEFAULT_SETTINGS.initialRenderCount);
-    s.appliedChatTruncation = next;
-  }
+  const next = s.enablePagedRender
+    ? clampInt(s.initialRenderCount, 1, UNLIMITED_INT_MAX, DEFAULT_SETTINGS.initialRenderCount)
+    : UNLIMITED_INT_MAX;
+  s.appliedChatTruncation = next;
 
   if (pu.chat_truncation !== next) {
     pu.chat_truncation = next;
     saveSettings(ctx);
   }
+}
+
+function restoreChatTruncation(ctx, s) {
+  const pu = ctx?.powerUserSettings;
+  if (!pu || s.appliedChatTruncation === undefined) return;
+
+  // 只归还旧版鸡尾酒仍在使用的值。用户后来从宿主设置改过的值继续有效。
+  if (pu.chat_truncation === s.appliedChatTruncation && s.hostChatTruncation !== undefined) {
+    pu.chat_truncation = s.hostChatTruncation;
+    if (IS_TAURITAVERN) {
+      for (const id of ['chat_truncation', 'chat_truncation_counter']) {
+        const input = document.getElementById(id);
+        if (input) input.value = String(pu.chat_truncation);
+      }
+    }
+  }
+
+  delete s.appliedChatTruncation;
+  delete s.hostChatTruncation;
+  saveSettings(ctx);
 }
 
 function applyHideCodeBlocks(enable) {
@@ -704,13 +708,7 @@ function insertMessagesInRafChunks(ctx, messageIdStart, totalToInsert, perFrame 
       if (preserveViewport && chatEl instanceof HTMLElement) {
         const delta = chatEl.scrollHeight - prevHeight;
         if (delta) {
-          // TT 2.4 起 #chat 的原生滚动只由 ChatSurface 写入（FrontendHostContract §3.7），
-          // 通过 getContext().scrollChatSurfaceTo() 补偿；上游 ST 没有该函数，仍直接写 scrollTop。
-          if (typeof ctx.scrollChatSurfaceTo === 'function') {
-            ctx.scrollChatSurfaceTo({ top: chatEl.scrollTop + delta });
-          } else {
-            chatEl.scrollTop += delta;
-          }
+          chatEl.scrollTop += delta;
         }
       }
 
@@ -783,10 +781,8 @@ async function loadMoreChunked(ctx) {
 
     // addOneMessage()/showMoreMessages() do not emit per-message rendered/updated events.
     // Emit one MESSAGE_UPDATED so renderers (e.g. JS-Slash-Runner) can re-scan newly inserted messages.
-    // TauriTavern 的契约：挂载/投影变化不得伪装成消息业务事件（docs/API/ChatSurface.md），
-    // 且宿主自己的 showMoreMessages() 也只发 MORE_MESSAGES_LOADED，所以 TT 上不补发。
     try {
-      if (!IS_TAURITAVERN && ctx?.eventSource?.emit && ctx?.eventTypes?.MESSAGE_UPDATED) {
+      if (ctx?.eventSource?.emit && ctx?.eventTypes?.MESSAGE_UPDATED) {
         void ctx.eventSource.emit(ctx.eventTypes.MESSAGE_UPDATED, finalMessageId);
       }
     } catch { }
@@ -1039,10 +1035,12 @@ function applyAll(ctx, s) {
   _swipeGuardNearBottomPx = s.swipeGuardNearBottomPx;
   _swipeGuardRequireLastMes = Boolean(s.swipeGuardRequireLastMes);
 
+  // TauriTavern 在两种渲染模式下都由聊天界面统一管理消息挂载与滚动。
+  if (IS_TAURITAVERN || !moduleEnabled) restoreChatTruncation(ctx, s);
+
   if (!moduleEnabled) {
     patchHljs(false);
     applyHideCodeBlocks(false);
-    if (!isBoundedChatSurface()) applyChatTruncation(ctx, s, false);
     uninstallLoadMoreOverride();
     if (_swipeGuardInstalled || _swipeGuardChatEl instanceof HTMLElement) {
       ensureSwipeGuardChatEl();
@@ -1053,10 +1051,8 @@ function applyAll(ctx, s) {
   patchHljs(s.disableCodeHighlight);
   applyHideCodeBlocks(s.hideCodeBlocks);
 
-  // TT 聊天虚拟化（有界 ChatSurface）开启时，#chat 由宿主的虚拟列表管理：没有 Show more 按钮，
-  // 手动 addOneMessage / 改 scrollTop 会与虚拟列表抢布局，所以分页相关机制整体不安装。
-  if (!isBoundedChatSurface()) {
-    applyChatTruncation(ctx, s, true);
+  if (!IS_TAURITAVERN) {
+    applyChatTruncation(ctx, s);
     installLoadMoreOverride(ctx);
     installAutoLoadScrollTrigger(ctx);
     installTopIntentLoadMore(ctx);
@@ -1096,6 +1092,7 @@ function renderCocktailSettings(container, ctx) {
         启用聊天渲染优化（总开关）
       </label>
 
+      ${IS_TAURITAVERN ? '' : `
       <label class="cocktail-field">
         <span class="cocktail-label">首屏渲染条数</span>
         <input id="st_cro_initialRenderCount" type="number" min="1" step="1">
@@ -1120,6 +1117,7 @@ function renderCocktailSettings(container, ctx) {
         <span class="cocktail-label">提前触发(px)</span>
         <input id="st_cro_autoLoadThresholdPx" type="number" min="0" max="10000" step="50">
       </label>
+      `}
 
       <label class="cocktail-check">
         <input id="st_cro_swipeGuardEnabled" type="checkbox">
@@ -1143,20 +1141,25 @@ function renderCocktailSettings(container, ctx) {
 
       <label class="cocktail-check">
         <input id="st_cro_disableCodeHighlight" type="checkbox">
-        禁用代码块高亮（推荐）
+        禁用代码块高亮${IS_TAURITAVERN ? '' : '（推荐）'}
       </label>
     </div>
 
+    ${IS_TAURITAVERN ? '' : `
     <div class="cocktail-actions">
       <button id="st_cro_reloadChat" type="button" class="cocktail-btn">应用并重载聊天</button>
     </div>
+    `}
 
     <div class="cocktail-help">
-      <div>说明：</div>
+      ${IS_TAURITAVERN ? `
+      <div>鸡尾酒的聊天设置在这里即时生效。TauriTavern 管理聊天分页与历史消息加载。</div>
+      ` : `
       <div>- “启用聊天渲染优化”：总开关。关闭后，本模块不会应用分页、加载更多、代码高亮、隐藏代码块和手势相关优化。</div>
       <div>- “首屏渲染条数”通过修改 <code>power_user.chat_truncation</code> 生效。</div>
       <div>- “启用分页渲染”：默认开启。关闭后会尽量一次性渲染全部消息（建议点“应用并重载聊天”）。</div>
       <div>- “加载更多每批”：把插入旧消息拆成多帧，减少卡顿。</div>
+      `}
       <div>- “防误触左右滑动切换”：用于解决手机竖向滚动时轻微横向偏移导致误切分支。</div>
       <div>- “横滑阈值(px)”（默认 60）：手指横向位移达到该值才会触发切换。调大更不易误触但更难触发；调小更灵敏但更容易误触。</div>
       <div>- “方向锁倍率(dx/dy)”（默认 1.8）：要求横向位移/纵向位移 ≥ 该倍率才算横滑。调大更严格更不易误触；调小更容易触发但更容易在斜滑/滚动时误判。</div>

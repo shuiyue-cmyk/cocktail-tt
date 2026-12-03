@@ -11,11 +11,12 @@
  * - 兼容模式：仍使用 jQuery UI sortable（低风险），但仅调整 helper/placeholder（不改条目外观）。
  */
 import { registerCocktailSubpanel } from '../core/subpanels.js';
+import { IS_TAURITAVERN } from '../core/host.js';
 
 const EXTENSION_NAME = 'st-worldinfo-drag-optimizer';
 
 const DEFAULT_SETTINGS = Object.freeze({
-  enabled: true,
+  enabled: !IS_TAURITAVERN,
   engine: 'indicator', // 'indicator' | 'sortable'
   helperMode: 'lite', // 'lite' | 'clone'
   appendToBody: true,
@@ -657,7 +658,12 @@ function refreshRuntime() {
   applyBodyClasses();
   uninstallIndicatorEngineIfNeeded();
 
-  if (!_settings?.enabled) return;
+  if (!_settings?.enabled) {
+    _observer?.disconnect();
+    _observer = null;
+    return;
+  }
+  installObserver();
   const listEl = getWorldEntriesListEl();
   if (!listEl) return;
 
@@ -696,7 +702,6 @@ async function init() {
   _ctx = ctx;
   _settings = ensureSettings(ctx);
   refreshRuntime();
-  installObserver();
   return true;
 }
 
@@ -713,7 +718,7 @@ function renderCocktailSettings(container, ctx) {
     <div class="cocktail-grid">
       <label class="cocktail-check">
         <input id="st_wido_enabled" type="checkbox">
-        启用 WorldInfo 拖拽排序优化（自定义排序）
+        启用鸡尾酒的世界书拖拽优化（自定义排序）
       </label>
 
       <label class="cocktail-field" title="推荐：指示线拖拽（拖动中不重排条目，松手一次性移动并保存），对重 UI 条目更流畅。">
@@ -764,9 +769,8 @@ function renderCocktailSettings(container, ctx) {
     </div>
 
     <div class="cocktail-help">
-      <div>说明：</div>
-      <div>- 酒馆核心使用 jQuery UI sortable 进行 WorldInfo 自定义排序。</div>
-      <div>- 默认使用“指示线拖拽”：拖动时不让列表项跟随移动，只显示轻量拖拽影子+插入指示线；松手后一次性移动并保存顺序。</div>
+      ${IS_TAURITAVERN ? '<div>TauriTavern 自带世界书列表优化。可在这里开启鸡尾酒的拖拽辅助。</div>' : ''}
+      <div>使用“指示线拖拽”时，松手后条目才移到指示线的位置并保存顺序。</div>
     </div>
   `;
   container.appendChild(root);

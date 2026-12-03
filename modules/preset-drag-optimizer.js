@@ -27,7 +27,7 @@ const EXTENSION_NAME = 'st-preset-drag-optimizer';
 const LEGACY_EXTENSION_NAME = 'st-preset-panel-optimizer';
 
 const DEFAULT_SETTINGS = Object.freeze({
-  enabled: true,
+  enabled: !IS_TAURITAVERN,
   // 连续切换多个开关时，合并为一次后台 dry-run
   debounceMs: 250,
   // PromptManager 拖拽优化（参考 WorldInfo 拖拽排序优化）
@@ -105,16 +105,16 @@ function ensureExtensionSettings(ctx) {
   root[EXTENSION_NAME] = root[EXTENSION_NAME] || {};
   const s = root[EXTENSION_NAME];
 
+  if (s.promptDragEnabled === undefined && s.optimizePromptDragDisplay !== undefined) {
+    s.promptDragEnabled = Boolean(s.optimizePromptDragDisplay);
+  }
+
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
     if (s[k] === undefined) s[k] = v;
   }
 
   s.enabled = Boolean(s.enabled);
   s.debounceMs = clampInt(s.debounceMs, 0, 5000, DEFAULT_SETTINGS.debounceMs);
-  // 兼容旧字段 optimizePromptDragDisplay
-  if (s.promptDragEnabled === undefined && s.optimizePromptDragDisplay !== undefined) {
-    s.promptDragEnabled = Boolean(s.optimizePromptDragDisplay);
-  }
   s.promptDragEnabled = Boolean(s.promptDragEnabled);
   s.engine = (s.engine === 'sortable') ? 'sortable' : 'indicator';
   s.helperMode = (s.helperMode === 'clone') ? 'clone' : 'lite';
@@ -792,30 +792,28 @@ async function installPatch() {
 
   const PromptManager = mod?.PromptManager;
   const proto = PromptManager?.prototype;
-  if (!proto || typeof proto.render !== 'function') {
+  if (!IS_TAURITAVERN && typeof proto?.render !== 'function') {
     console.warn(`[${EXTENSION_NAME}] PromptManager.prototype.render not found`);
     return false;
   }
 
-  if (typeof proto.makeDraggable !== 'function') {
+  if (typeof proto?.makeDraggable !== 'function') {
     console.warn(`[${EXTENSION_NAME}] PromptManager.prototype.makeDraggable not found`);
     return false;
   }
 
-  const renderAlreadyPatched = Boolean(proto.render.__stPresetPanelOptimizerPatched);
   const dragAlreadyPatched = Boolean(proto.makeDraggable.__stPresetPanelOptimizerDragPatched);
-
-  const originalRender = renderAlreadyPatched
-    ? (proto.render.__stPresetPanelOptimizerOriginalRender || proto.render)
-    : proto.render;
-  STATE.originalRender = originalRender;
 
   const originalMakeDraggable = dragAlreadyPatched
     ? (proto.makeDraggable.__stPresetPanelOptimizerOriginalMakeDraggable || proto.makeDraggable)
     : proto.makeDraggable;
   STATE.originalMakeDraggable = originalMakeDraggable;
 
-  if (!renderAlreadyPatched) {
+  // TauriTavern 更新预设列表并合并后台试跑，鸡尾酒只在启用拖拽优化时接入拖拽初始化。
+  if (!IS_TAURITAVERN && !proto.render.__stPresetPanelOptimizerPatched) {
+    const originalRender = proto.render;
+    STATE.originalRender = originalRender;
+
     function patchedRender(afterTryGenerate = true) {
       // Keep exact behavior when disabled.
       const ctx = getCtx();
@@ -825,15 +823,6 @@ async function installPatch() {
       applyBodyClasses();
 
       if (!settings?.enabled) {
-        return originalRender.call(this, afterTryGenerate);
-      }
-
-      // TauriTavern 已重写 PromptManager 的渲染调度：render(true) 本身不阻塞 UI，
-      // dry-run 统一交给 renderDryRunLatest()（只保留最新任务的调度器，合并/丢弃过期的 dry-run），
-      // 面板隐藏时只跳过 UI 渲染、可见时补刷（#uiStale）。
-      // 这里若再自行调用 pm.tryGenerate()，就会绕过该调度器，与宿主的那一次重复执行（dry-run 还会写变量、发生成事件）。
-      // 所以 TT 上 render 原样透传，只保留拖拽优化。
-      if (IS_TAURITAVERN) {
         return originalRender.call(this, afterTryGenerate);
       }
 
@@ -896,8 +885,9 @@ async function init() {
   STATE.settings = ensureExtensionSettings(ctx);
   applyBodyClasses();
 
-  // Always install patch once; runtime switch controls behavior.
-  await installPatch();
+  if (!IS_TAURITAVERN || (STATE.settings?.enabled && STATE.settings?.promptDragEnabled)) {
+    await installPatch();
+  }
   refreshPromptDragRuntime();
 }
 
@@ -908,13 +898,15 @@ function renderCocktailSettings(container, ctx) {
     <div class="cocktail-grid">
       <label class="cocktail-check">
         <input id="st_pdo_enabled" type="checkbox">
-        启用预设拖拽与面板优化（先切换 UI，后台补齐统计）
+        ${IS_TAURITAVERN ? '启用鸡尾酒的预设拖拽优化' : '启用预设拖拽与面板优化（先切换界面，后台补齐统计）'}
       </label>
 
+      ${IS_TAURITAVERN ? '' : `
       <label class="cocktail-field">
         <span class="cocktail-label">后台合并延迟(ms)</span>
         <input id="st_pdo_debounce" type="number" min="0" max="5000" step="10">
       </label>
+      `}
 
       <label class="cocktail-check" title="对 PromptManager 预设条目列表启用拖拽排序优化。">
         <input id="st_pdo_drag_enabled" type="checkbox">
@@ -969,10 +961,8 @@ function renderCocktailSettings(container, ctx) {
     </div>
 
     <div class="cocktail-help">
-      <div>说明：</div>
-      <div>- 本模块用于优化“预设/配置相关面板”的交互体验。</div>
-      <div>- PromptManager 列表开关不再等待 token 计数完成（token 统计后台更新）。</div>
-      <div>- 预设条目拖拽优化与 WorldInfo 拖拽优化对齐：支持“指示线拖拽 / 原生 sortable”两种引擎。</div>
+      <div>${IS_TAURITAVERN ? 'TauriTavern 自带预设面板优化。可在这里开启鸡尾酒的拖拽辅助。' : '预设开关即时更新界面，统计在后台完成。'}</div>
+      <div>拖拽可使用指示线或让条目跟随移动。</div>
     </div>
   `;
 
@@ -1011,7 +1001,7 @@ function renderCocktailSettings(container, ctx) {
     applyBodyClasses();
   };
 
-  const onChange = () => {
+  const onChange = async () => {
     const s = ensureExtensionSettings(ctx);
     if (!s) return;
     if ($enabled) s.enabled = Boolean($enabled.checked);
@@ -1027,6 +1017,9 @@ function renderCocktailSettings(container, ctx) {
     if ($debug) s.debugLog = Boolean($debug.checked);
     STATE.settings = s;
     applyBodyClasses();
+    if (IS_TAURITAVERN && s.enabled && s.promptDragEnabled) {
+      await installPatch();
+    }
     refreshPromptDragRuntime();
     saveSettings(ctx);
     refreshUI();
@@ -1064,7 +1057,7 @@ function renderCocktailSettings(container, ctx) {
 // 注册到“鸡尾酒”统一面板
 registerCocktailSubpanel({
   id: EXTENSION_NAME,
-  title: '预设拖拽与面板优化',
+  title: IS_TAURITAVERN ? '预设拖拽优化' : '预设拖拽与面板优化',
   order: 40,
   render: renderCocktailSettings,
 });
